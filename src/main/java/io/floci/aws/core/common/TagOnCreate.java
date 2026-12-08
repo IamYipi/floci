@@ -69,12 +69,14 @@ final class TagOnCreate {
      * the CreateAction key, whether the operation's own action takes the tags as well, the keys naming a resource
      * type's tags that take them too ({@code s3tables:TableBucketTag/} for a table bucket's create), whether AWS
      * grants the tagging actions on any resource ({@code *}), whether any one of the actions allowing every set
-     * will do ({@code anyTagging}) rather than every one of them, and the keys of the tags a request removing them
-     * lists, once as each handler serving it reads them and once under each other spelling.
+     * will do ({@code anyTagging}) rather than every one of them, the keys of the tags a request removing them
+     * lists, once as each handler serving it reads them and once under each other spelling, and the sets of a member
+     * AWS checks a tagging action of its own for ({@code scoped}), which none of the others is checked for nor the
+     * operation's own action takes.
      */
     record Tagging(List<String> actions, List<TagSet> sets, List<TagSet> otherSpellings, boolean createAction,
                    boolean requestTags, List<String> requestTagKeys, boolean anyResource, boolean anyTagging,
-                   List<List<String>> tagKeys) {
+                   List<List<String>> tagKeys, List<Scoped> scoped) {
 
         /** Every set each tagging action is checked for, so no tag a handler might apply goes unchecked. */
         List<TagSet> checked() {
@@ -82,6 +84,15 @@ final class TagOnCreate {
             checked.addAll(otherSpellings);
             return checked;
         }
+    }
+
+    /**
+     * A tagging action AWS checks only for one member's tags, and each set of them, as its handler reads them and
+     * under any other spelling: {@code batch:SetCapacityTags}, which "AWS Batch evaluates [...] as an additional
+     * authorization check whenever a CreateComputeEnvironment or UpdateComputeEnvironment request includes
+     * capacityTags", for the {@code computeResources.capacityTags} a compute environment's instances get.
+     */
+    record Scoped(String action, List<TagSet> sets) {
     }
 
     /**
@@ -140,22 +151,30 @@ final class TagOnCreate {
                                         JsonNode body, Map<String, List<String>> query) {
         Set<TagSet> sets = new LinkedHashSet<>();
         Set<TagSet> otherSpellings = new LinkedHashSet<>();
+        Map<String, Set<TagSet>> scoped = new LinkedHashMap<>();
         for (TagOnCreateMembers.Member member : entry.members()) {
+            boolean own = !member.tagging().isEmpty();
+            Set<TagSet> read = own ? new LinkedHashSet<>() : sets;
+            Set<TagSet> spelled = own ? new LinkedHashSet<>() : otherSpellings;
             if (!form.isEmpty()) {
                 if (member.inForm()) {
-                    sets.addAll(fromForm(form, operation, member));
+                    read.addAll(fromForm(form, operation, member));
                 }
-                otherSpellings.addAll(anySpellingInForm(form, member));
+                spelled.addAll(anySpellingInForm(form, member));
             } else if (body != null && body.isObject()) {
                 Map<String, Map<String, String>> byType = new LinkedHashMap<>();
                 collect(topLevel(body, operation, member.steps().getFirst().name()), member, 0, null, byType);
-                byType.forEach((type, tags) -> add(sets, type, tags));
-                otherSpellings.addAll(anySpellingInBody(body, member));
+                byType.forEach((type, tags) -> add(read, type, tags));
+                spelled.addAll(anySpellingInBody(body, member));
+            }
+            if (own) {
+                withoutRepeats(spelled, read);
+                read.addAll(spelled);
+                member.tagging().forEach(action -> scoped.computeIfAbsent(action, ignored -> new LinkedHashSet<>())
+                        .addAll(read));
             }
         }
-        // A set already in one the handler reads, of the same resource type, adds nothing to check.
-        otherSpellings.removeIf(other -> sets.stream().anyMatch(set -> Objects.equals(set.resourceType(),
-                other.resourceType()) && set.tags().entrySet().containsAll(other.tags().entrySet())));
+        withoutRepeats(otherSpellings, sets);
         // Two lists the table names, read where a request holds both under one name, are one list.
         Set<List<String>> tagKeys = new LinkedHashSet<>();
         for (TagOnCreateMembers.KeyList list : entry.tagKeys()) {
@@ -172,10 +191,23 @@ final class TagOnCreate {
                 tagKeys.addAll(keysInBody(body, list.step()));
             }
         }
-        return sets.isEmpty() && otherSpellings.isEmpty() && tagKeys.isEmpty() ? Optional.empty()
+        List<Scoped> scopedSets = new ArrayList<>();
+        scoped.forEach((action, read) -> {
+            if (!read.isEmpty()) {
+                scopedSets.add(new Scoped(action, List.copyOf(read)));
+            }
+        });
+        return sets.isEmpty() && otherSpellings.isEmpty() && tagKeys.isEmpty() && scopedSets.isEmpty()
+                ? Optional.empty()
                 : Optional.of(new Tagging(entry.tagging(), List.copyOf(sets), List.copyOf(otherSpellings),
                         entry.createAction(), entry.requestTags(), entry.requestTagKeys(), entry.anyResource(),
-                        entry.anyTagging(), List.copyOf(tagKeys)));
+                        entry.anyTagging(), List.copyOf(tagKeys), List.copyOf(scopedSets)));
+    }
+
+    /** Drops each of {@code spelled} a set of {@code read} of the same resource type holds: it adds nothing to check. */
+    private static void withoutRepeats(Set<TagSet> spelled, Set<TagSet> read) {
+        spelled.removeIf(other -> read.stream().anyMatch(set -> Objects.equals(set.resourceType(),
+                other.resourceType()) && set.tags().entrySet().containsAll(other.tags().entrySet())));
     }
 
     /**

@@ -841,6 +841,81 @@ class IamTagOnCreateEnforcementIntegrationTest {
         cleanup.register(() -> admin("guardduty", region).delete("/detector/{id}", untagged));
     }
 
+    /**
+     * Batch checks {@code batch:SetCapacityTags} for a compute environment's {@code computeResources.capacityTags}
+     * alone, "whenever a CreateComputeEnvironment or UpdateComputeEnvironment request includes capacityTags", and
+     * {@code batch:TagResource} for the compute environment's own {@code tags}: a deny on one never refuses the
+     * other's tags, and a request carrying no capacity tags needs no {@code batch:SetCapacityTags}.
+     */
+    @Test
+    void capacityTagsNeedSetCapacityTagsAloneAndTheComputeEnvironmentsTagsTagResource() {
+        User user = user("tag-capacity");
+        user.policy(allow("batch:*") + "," + denyTeam("batch:SetCapacityTags", "red") + ","
+                + denyTeam("batch:TagResource", "green"));
+        String name = "tag-capacity-" + suffix();
+        cleanup.register(() -> admin("batch").contentType("application/json")
+                .body("{\"computeEnvironment\":\"" + name + "\"}").post("/v1/deletecomputeenvironment"));
+
+        refusedRest(user.rest("batch").body(computeEnvironment(name, "red", "blue"))
+                .post("/v1/createcomputeenvironment").then(), "batch:SetCapacityTags");
+        refusedRest(user.rest("batch").body(computeEnvironment(name, "blue", "green"))
+                .post("/v1/createcomputeenvironment").then(), "batch:TagResource");
+        refusedRest(user.rest("batch").body("{\"computeEnvironment\":\"" + name + "\",\"computeResources\":"
+                + "{\"capacityTags\":{\"team\":\"red\"}}}").post("/v1/updatecomputeenvironment").then(),
+                "batch:SetCapacityTags");
+        // Capacity tags a TagResource deny names, and tags a SetCapacityTags deny names, are not theirs.
+        user.rest("batch").body(computeEnvironment(name, "green", "red")).post("/v1/createcomputeenvironment").then()
+                .body(not(containsString("AccessDenied")));
+        user.policy(allow("batch:CreateComputeEnvironment") + "," + allow("batch:TagResource"));
+        user.rest("batch").body("{\"computeEnvironmentName\":\"" + name + "-plain\",\"type\":\"UNMANAGED\","
+                + "\"tags\":{\"team\":\"blue\"}}").post("/v1/createcomputeenvironment").then()
+                .body(not(containsString("AccessDenied")));
+        cleanup.register(() -> admin("batch").contentType("application/json")
+                .body("{\"computeEnvironment\":\"" + name + "-plain\"}").post("/v1/deletecomputeenvironment"));
+    }
+
+    /**
+     * QuickSight, AWS Marketplace and Service Catalog are read too: a dashboard's tags need
+     * {@code quicksight:TagResource}, a change set's {@code ChangeSetTags} {@code aws-marketplace:TagResource}, and
+     * a portfolio update's {@code AddTags} and {@code RemoveTags} go to its own action, as the request's tags and the
+     * keys of the tags it removes.
+     */
+    @Test
+    void dashboardsChangeSetsAndPortfolioUpdatesAreCheckedWithTheirTags() {
+        User user = user("tag-catalogs");
+        user.policy(allow("quicksight:*") + "," + allow("aws-marketplace:*") + "," + allow("servicecatalog:*") + ","
+                + denyTeam("quicksight:TagResource", "red") + "," + denyTeam("aws-marketplace:TagResource", "red")
+                + "," + denyTeam("servicecatalog:UpdatePortfolio", "red") + ",{\"Effect\":\"Deny\","
+                + "\"Action\":\"servicecatalog:UpdatePortfolio\",\"Resource\":\"*\","
+                + "\"Condition\":{\"ForAnyValue:StringEquals\":{\"aws:TagKeys\":[\"owner\"]}}}");
+        String dashboard = "tag-dashboard-" + suffix();
+        cleanup.register(() -> admin("quicksight").delete("/accounts/" + ACCOUNT + "/dashboards/" + dashboard));
+
+        // QuickSight's model sends AccessDeniedException as a 401.
+        user.rest("quicksight").body(dashboard(dashboard, "red"))
+                .post("/accounts/" + ACCOUNT + "/dashboards/" + dashboard).then().statusCode(401)
+                .body(containsString("not authorized to perform: quicksight:TagResource"));
+        user.rest("quicksight").body(dashboard(dashboard, "blue"))
+                .post("/accounts/" + ACCOUNT + "/dashboards/" + dashboard).then()
+                .body(not(containsString("AccessDenied")));
+
+        refusedRest(user.rest("aws-marketplace").body(changeSet("red")).post("/StartChangeSet").then(),
+                "aws-marketplace:TagResource");
+        user.rest("aws-marketplace").body(changeSet("blue")).post("/StartChangeSet").then()
+                .body(not(containsString("AccessDenied")));
+
+        String portfolio = "port-" + suffix();
+        refusedJson(user.json("servicecatalog", "AWS242ServiceCatalogService.UpdatePortfolio", "1.1")
+                .body("{\"Id\":\"" + portfolio + "\",\"AddTags\":[{\"Key\":\"team\",\"Value\":\"red\"}]}")
+                .post("/").then(), "servicecatalog:UpdatePortfolio");
+        refusedJson(user.json("servicecatalog", "AWS242ServiceCatalogService.UpdatePortfolio", "1.1")
+                .body("{\"Id\":\"" + portfolio + "\",\"RemoveTags\":[\"owner\"]}").post("/").then(),
+                "servicecatalog:UpdatePortfolio");
+        user.json("servicecatalog", "AWS242ServiceCatalogService.UpdatePortfolio", "1.1")
+                .body("{\"Id\":\"" + portfolio + "\",\"AddTags\":[{\"Key\":\"team\",\"Value\":\"blue\"}],"
+                        + "\"RemoveTags\":[\"env\"]}").post("/").then().body(not(containsString("AccessDenied")));
+    }
+
     /** An {@code EnableSecurityHub} body tagging the hub with the {@code team} given, or with no tags. */
     private static String hub(String team) {
         return team == null ? "{\"EnableDefaultStandards\":false}"
@@ -877,6 +952,30 @@ class IamTagOnCreateEnforcementIntegrationTest {
             index++;
         }
         return request.post("/").then();
+    }
+
+    /** A deny of {@code action} for a request tagging {@code team} with {@code value}. */
+    private static String denyTeam(String action, String value) {
+        return "{\"Effect\":\"Deny\",\"Action\":\"" + action + "\",\"Resource\":\"*\","
+                + "\"Condition\":{\"StringEquals\":{\"aws:RequestTag/team\":\"" + value + "\"}}}";
+    }
+
+    /** An unmanaged compute environment whose capacity tags and own tags each tag a team. */
+    private static String computeEnvironment(String name, String capacityTeam, String team) {
+        return "{\"computeEnvironmentName\":\"" + name + "\",\"type\":\"UNMANAGED\",\"computeResources\":"
+                + "{\"capacityTags\":{\"team\":\"" + capacityTeam + "\"}},\"tags\":{\"team\":\"" + team + "\"}}";
+    }
+
+    private static String dashboard(String id, String team) {
+        return "{\"DashboardId\":\"" + id + "\",\"Name\":\"" + id + "\",\"Tags\":[{\"Key\":\"team\","
+                + "\"Value\":\"" + team + "\"}]}";
+    }
+
+    private static String changeSet(String team) {
+        return "{\"Catalog\":\"AWSMarketplace\",\"ChangeSet\":[{\"ChangeType\":\"CreateProduct\",\"Entity\":"
+                + "{\"Type\":\"SaaSProduct@1.0\",\"Identifier\":\"@1\"},\"DetailsDocument\":"
+                + "{\"ProductTitle\":\"Tagged\"}}],\"ChangeSetTags\":[{\"Key\":\"team\",\"Value\":\"" + team
+                + "\"}]}";
     }
 
     private static ValidatableResponse createApplication(User user, String name, String team) {
